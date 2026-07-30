@@ -110,6 +110,7 @@ pub struct ConnectionOptions {
     max_connection_age: Option<Duration>,
     max_connection_age_jitter_factor: f64,
     connect_timeout: Option<Duration>,
+    pool_max_idle_per_host: Option<usize>,
 }
 
 impl ConnectionOptions {
@@ -139,6 +140,16 @@ impl ConnectionOptions {
     #[must_use]
     pub const fn connect_timeout(mut self, connect_timeout: Option<Duration>) -> Self {
         self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Keeps at most this many idle connections per host in the pool. `Some(0)` disables
+    /// pooling, so every request opens a new connection.
+    ///
+    /// `None`, the default, keeps hyper's limit (unbounded).
+    #[must_use]
+    pub const fn pool_max_idle_per_host(mut self, pool_max_idle_per_host: Option<usize>) -> Self {
+        self.pool_max_idle_per_host = pool_max_idle_per_host;
         self
     }
 }
@@ -195,11 +206,14 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(connector: HttpProxyConnector) -> Self {
+    fn new(connector: HttpProxyConnector, options: ConnectionOptions) -> Self {
+        let mut builder = Client::builder(CpuTimedExecutor);
         // The pool timer closes idle connections in the background, as the Hyper 0.14 client did.
-        let client = Client::builder(CpuTimedExecutor)
-            .pool_timer(TokioTimer::new())
-            .build(connector.clone());
+        builder.pool_timer(TokioTimer::new());
+        if let Some(max_idle) = options.pool_max_idle_per_host {
+            builder.pool_max_idle_per_host(max_idle);
+        }
+        let client = builder.build(connector.clone());
         Self { client, connector }
     }
 }
@@ -253,7 +267,7 @@ impl HttpClient {
     pub fn with_options(&self, options: ConnectionOptions) -> Self {
         let connector = self.pool.load().connector.clone().with_options(options);
         Self {
-            pool: Arc::new(ArcSwap::from_pointee(Pool::new(connector))),
+            pool: Arc::new(ArcSwap::from_pointee(Pool::new(connector, options))),
             routes: Arc::clone(&self.routes),
             options,
         }
@@ -277,7 +291,7 @@ impl HttpClient {
     ) -> Result<Pool, BoxError> {
         let connector = HttpProxyConnector::new(tls, Arc::clone(routes), ForwardProxyAlpn::Http1)?
             .with_options(options);
-        Ok(Pool::new(connector))
+        Ok(Pool::new(connector, options))
     }
 
     /// Inserts the forward proxy credentials that the route of `request` needs, unless it

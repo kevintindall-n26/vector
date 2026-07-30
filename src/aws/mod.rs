@@ -45,6 +45,7 @@ use regex::RegexSet;
 pub use region::RegionOrEndpoint;
 use snafu::Snafu;
 pub use timeout::AwsTimeout;
+use vector_http::ConnectionOptions;
 
 use crate::{
     config::ProxyConfig,
@@ -108,18 +109,53 @@ fn check_response(res: &HttpResponse) -> bool {
         || (status.is_client_error() && re.is_match(response_body.as_ref()))
 }
 
-/// Creates the HTTP client that sends AWS requests with Vector's OpenSSL TLS settings and proxy
-/// routing. All AWS requests should use it, as the AWS crates by default use `RustTLS`, which we
-/// have turned off to consistently use OpenSSL.
+/// Creates the HTTP client that sends AWS requests with Vector's OpenSSL TLS settings, proxy
+/// routing and the given connection `options`. All AWS requests should use a client built here,
+/// as the AWS crates by default use `RustTLS`, which we have turned off to consistently use
+/// OpenSSL.
+fn build_connector(
+    proxy: &ProxyConfig,
+    tls_options: Option<&TlsConfig>,
+    options: ConnectionOptions,
+) -> crate::Result<SharedHttpClient> {
+    let tls_settings = MaybeTlsSettings::tls_client(tls_options)?;
+    Ok(SharedHttpClient::new(
+        http_client::SdkHttpClient::new_with_options(tls_settings, proxy, options)?,
+    ))
+}
+
+/// Creates the HTTP client for AWS data-plane traffic: the SDK service clients (e.g. S3,
+/// CloudWatch Logs, Kinesis, SQS). These clients are reused for the lifetime of a sink/source
+/// and see frequent traffic, so the connection pool is kept to amortize the TCP+TLS handshake
+/// across calls.
 fn connector(
     proxy: &ProxyConfig,
     tls_options: Option<&TlsConfig>,
 ) -> crate::Result<SharedHttpClient> {
-    let tls_settings = MaybeTlsSettings::tls_client(tls_options)?;
-    Ok(SharedHttpClient::new(http_client::SdkHttpClient::new(
-        tls_settings,
+    build_connector(proxy, tls_options, ConnectionOptions::default())
+}
+
+/// Creates the HTTP client for low-frequency AWS control-plane calls: credential resolution
+/// (STS `AssumeRole`/`AssumeRoleWithWebIdentity`, IMDS, ECS container credentials) and region
+/// resolution.
+///
+/// Connection pooling is disabled here via `pool_max_idle_per_host(0)`. These calls happen only
+/// on credential cache miss / near-expiry — often less than once per hour per assumed-role
+/// session — so a pooled connection would sit idle far longer than the idle-close window
+/// enforced by NLBs/ALBs and metadata proxies. hyper's pool checkout only consults a cached
+/// `is_open()` flag rather than probing the socket, so it can hand out a connection the remote
+/// has already closed, surfacing as `hyper::Error(IncompleteMessage)` / "connection reset by
+/// peer" on the credentials path. A fresh handshake per call is negligible at this call volume
+/// and eliminates the stale-connection race entirely for these clients.
+fn credentials_connector(
+    proxy: &ProxyConfig,
+    tls_options: Option<&TlsConfig>,
+) -> crate::Result<SharedHttpClient> {
+    build_connector(
         proxy,
-    )?))
+        tls_options,
+        ConnectionOptions::default().pool_max_idle_per_host(Some(0)),
+    )
 }
 
 /// Creates the HTTP client that AWS service clients use: [`connector`] behind the connector that
@@ -156,7 +192,7 @@ pub fn region_provider(
 ) -> crate::Result<impl ProvideRegion + use<>> {
     // Region is not yet known here, so we cannot wrap with AwsHttpClient for observability.
     let config = aws_config::provider_config::ProviderConfig::default()
-        .with_http_client(connector(proxy, tls_options)?);
+        .with_http_client(credentials_connector(proxy, tls_options)?);
 
     Ok(aws_config::meta::region::RegionProviderChain::first_try(
         aws_config::environment::EnvironmentVariableRegionProvider::new(),
@@ -644,7 +680,11 @@ mod tests {
     use aws_credential_types::Credentials;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
-    use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::mpsc,
+    };
 
     use super::*;
     use crate::test_util::http::spawn_blackhole_http_server;
@@ -838,6 +878,56 @@ mod tests {
             .expect_err("the server never responds");
 
         assert!(error.is_timeout(), "expected a timeout error: {error:?}");
+    }
+
+    /// The credentials connector does not pool connections, also for the clients it derives per
+    /// connect timeout, so a connection is closed as soon as its response completes instead of
+    /// idling until a load balancer or metadata proxy closes it.
+    #[tokio::test]
+    async fn credentials_connector_does_not_reuse_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0; 4096];
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.expect("read request");
+                assert_ne!(
+                    read, 0,
+                    "the client closed the connection before the request"
+                );
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("write response");
+            // `0` once the client closes the connection.
+            stream.read(&mut buffer).await.expect("read after response")
+        });
+
+        let settings = HttpConnectorSettings::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build();
+        let http_connector = credentials_connector(&ProxyConfig::default(), None)
+            .expect("connector builds")
+            .http_connector(&settings, &http_client::test_runtime_components());
+        let request = http::Request::get(format!("http://{address}/"))
+            .body(SdkBody::empty())
+            .expect("valid request");
+        let request = HttpRequest::try_from(request).expect("valid SDK request");
+        let response = http_connector
+            .call(request)
+            .await
+            .expect("request succeeds");
+        response.into_body().collect().await.expect("response body");
+
+        let read = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the connection is closed without waiting for the idle timeout")
+            .expect("server task");
+        assert_eq!(read, 0);
     }
 
     /// A stream the server refuses over HTTP/2 was not processed, so the SDK connector reports

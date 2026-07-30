@@ -249,7 +249,7 @@ impl AwsAuthentication {
         session_name: Option<&str>,
     ) -> crate::Result<AssumeRoleProviderBuilder> {
         let connector = super::AwsHttpClient {
-            http: super::connector(proxy, tls_options)?,
+            http: super::credentials_connector(proxy, tls_options)?,
             region: region.clone(),
             emit_bytes_sent: false,
         };
@@ -334,7 +334,7 @@ impl AwsAuthentication {
 
                 let auth_region = region.clone().map(Region::new).unwrap_or(service_region);
                 let connector = super::AwsHttpClient {
-                    http: super::connector(proxy, tls_options)?,
+                    http: super::credentials_connector(proxy, tls_options)?,
                     region: auth_region.clone(),
                     emit_bytes_sent: false,
                 };
@@ -418,7 +418,7 @@ async fn default_credentials_provider(
     imds: ImdsAuthentication,
 ) -> crate::Result<SharedCredentialsProvider> {
     let connector = super::AwsHttpClient {
-        http: super::connector(proxy, tls_options)?,
+        http: super::credentials_connector(proxy, tls_options)?,
         region: region.clone(),
         emit_bytes_sent: false,
     };

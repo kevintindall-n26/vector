@@ -971,4 +971,51 @@ mod tests {
         assert_eq!(read, 0);
         drop(client);
     }
+
+    #[tokio::test]
+    async fn disabled_pool_closes_connections_after_each_response() {
+        // Answer one keep-alive request, then report what the next read of the connection
+        // returns: `0` once the client closes it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(
+                    read, 0,
+                    "the client closed the connection before the request"
+                );
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            stream.read(&mut buffer).await.unwrap()
+        });
+
+        let client = HttpClient::new_with_options(
+            MaybeTls::Raw(()),
+            &ProxyConfig::default(),
+            ConnectionOptions::default().pool_max_idle_per_host(Some(0)),
+        )
+        .unwrap();
+        let request = Request::get(format!("http://127.0.0.1:{port}/"))
+            .body(empty_body())
+            .unwrap();
+        let response = client.send(request).await.unwrap();
+        response.into_body().collect().await.unwrap();
+
+        // Without a pool, the connection is closed as soon as the response completes, well
+        // before the 90 second idle timeout.
+        let read = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the connection should be closed without waiting for the idle timeout")
+            .unwrap();
+        assert_eq!(read, 0);
+        drop(client);
+    }
 }

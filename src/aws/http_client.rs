@@ -39,19 +39,37 @@ use crate::{config::ProxyConfig, tls::MaybeTlsSettings};
 pub(crate) struct SdkHttpClient {
     /// The client for requests without a connect timeout. Clients with one are derived from it.
     client: vector_http::HttpClient,
+    /// The connection options of `client`, which the clients derived from it keep.
+    options: ConnectionOptions,
     connectors: RwLock<HashMap<CacheKey, SharedHttpConnector>>,
 }
 
 impl SdkHttpClient {
-    /// Builds the client, so that invalid TLS or proxy settings are reported here rather than by
-    /// the first request.
+    /// Like [`SdkHttpClient::new_with_options`], with the default connection options.
     ///
     /// # Errors
     ///
     /// Returns an error if a configured proxy URL is invalid or the TLS settings cannot build a
     /// connector.
+    #[cfg(test)]
     pub(crate) fn new(tls: MaybeTlsSettings, proxy: &ProxyConfig) -> crate::Result<Self> {
-        let client = vector_http::HttpClient::new(tls, proxy)?;
+        Self::new_with_options(tls, proxy, ConnectionOptions::default())
+    }
+
+    /// Builds the client with the given connection `options`, which the clients built for each
+    /// connect timeout keep, so that invalid TLS or proxy settings are reported here rather than
+    /// by the first request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a configured proxy URL is invalid or the TLS settings cannot build a
+    /// connector.
+    pub(crate) fn new_with_options(
+        tls: MaybeTlsSettings,
+        proxy: &ProxyConfig,
+        options: ConnectionOptions,
+    ) -> crate::Result<Self> {
+        let client = vector_http::HttpClient::new_with_options(tls, proxy, options)?;
         let connector = SharedHttpConnector::new(SdkHttpConnector {
             client: client.clone(),
             read_timeout: None,
@@ -59,6 +77,7 @@ impl SdkHttpClient {
 
         Ok(Self {
             client,
+            options,
             connectors: RwLock::new(HashMap::from([(CacheKey::default(), connector)])),
         })
     }
@@ -66,7 +85,7 @@ impl SdkHttpClient {
     fn build_connector(&self, key: CacheKey, components: &RuntimeComponents) -> SdkHttpConnector {
         let client = self
             .client
-            .with_options(ConnectionOptions::default().connect_timeout(key.connect_timeout));
+            .with_options(self.options.connect_timeout(key.connect_timeout));
         let read_timeout = key.read_timeout.map(|duration| ReadTimeout {
             sleep: components
                 .sleep_impl()
